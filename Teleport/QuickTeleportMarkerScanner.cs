@@ -4,6 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Interface.Textures;
 using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
 using ECommons.Logging;
@@ -33,25 +36,48 @@ internal sealed record QuickTeleportMarker(
 
 internal sealed class QuickTeleportMarkerScanner : IDisposable
 {
-    private sealed class PendingQuestInteraction
+    private const long QuestTeleportTimeoutMilliseconds = 20000;
+    private const long InteractionWindowMilliseconds = 1000;
+    private const long StageDelayMilliseconds = 100;
+    private const long InteractionRetryMilliseconds = 50;
+    private const float VnavmeshPathfindThreshold = 30f;
+
+    private enum QuestTeleportPhase
+    {
+        WaitForVnavmesh,
+        WaitForMovement,
+        CorrectMarkerPosition,
+        InteractWithQuestTarget
+    }
+
+    private sealed class PendingQuestTeleport
     {
         internal required QuickTeleportMarker Marker { get; init; }
         internal required uint TerritoryId { get; init; }
         internal required long Deadline { get; init; }
+        internal QuestTeleportPhase Phase { get; set; }
+        internal QuestTeleportPhase PhaseAfterMovement { get; set; }
+        internal Vector3 MovementTarget { get; set; }
+        internal bool UsesVnavmesh { get; set; }
+        internal long InteractionDeadline { get; set; }
         internal long NextAttempt { get; set; }
-        internal int PositionAdjustments { get; set; }
     }
 
     private readonly Dictionary<uint, List<QuickTeleportMarker>> staticMarkerCache = new();
     private long lastScanAt;
     private uint lastTerritoryId;
-    private PendingQuestInteraction? pendingInteraction;
+    private PendingQuestTeleport? pendingQuestTeleport;
     private bool disposed;
 
     internal IReadOnlyList<QuickTeleportMarker> MapMarkers { get; private set; } = [];
     internal IReadOnlyList<QuickTeleportMarker> QuestMarkers { get; private set; } = [];
     internal string LastScanError { get; private set; } = string.Empty;
-    internal string PendingInteractionName => pendingInteraction?.Marker.Name ?? string.Empty;
+    internal string PendingInteractionName => pendingQuestTeleport?.Marker.Name ?? string.Empty;
+    internal long PendingInteractionRemainingMilliseconds => pendingQuestTeleport is { } pending
+        ? Math.Max(0, pending.InteractionDeadline - Environment.TickCount64)
+        : 0;
+    internal bool IsQuestTeleportRunning => pendingQuestTeleport is not null;
+    internal static bool IsOccupiedInEvent => ECommons.GenericHelpers.IsOccupied();
 
     internal QuickTeleportMarkerScanner()
     {
@@ -65,7 +91,7 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
 
         disposed = true;
         Svc.Framework.Update -= OnFrameworkUpdate;
-        pendingInteraction = null;
+        CancelPendingInteraction();
     }
 
     internal void RefreshIfNeeded(bool force = false)
@@ -99,21 +125,85 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
         }
         catch (Exception exception)
         {
+            // A failed scan must not leave stale markers actionable in the panel.
+            MapMarkers = [];
+            QuestMarkers = [];
             LastScanError = exception.Message;
             PluginLog.Warning($"刷新快捷传送地图标记失败：{exception}");
         }
     }
 
-    internal void QueueQuestInteraction(QuickTeleportMarker marker)
+    internal unsafe bool StartQuestTeleport(QuickTeleportMarker marker)
     {
+        if (IsOccupiedInEvent)
+        {
+            Svc.Chat.PrintError("当前正处于事件交互中，暂时不能执行任务传送。");
+            return false;
+        }
+
+        var player = StaticUtils.LocalPlayer;
+        if (player is null)
+            return false;
+
+        CancelPendingInteraction();
+
         var now = Environment.TickCount64;
-        pendingInteraction = new PendingQuestInteraction
+        var pending = new PendingQuestTeleport
         {
             Marker = marker,
             TerritoryId = Svc.ClientState.TerritoryType,
-            NextAttempt = now + 120,
-            Deadline = now + 3500
+            Deadline = now + QuestTeleportTimeoutMilliseconds,
+            Phase = QuestTeleportPhase.InteractWithQuestTarget,
+            PhaseAfterMovement = QuestTeleportPhase.CorrectMarkerPosition,
+            MovementTarget = marker.Position,
+            NextAttempt = now
         };
+
+        pendingQuestTeleport = pending;
+
+        if (IsNearMarker(player.Position, marker))
+        {
+            BeginInteractionWindow(pending, now);
+            return true;
+        }
+
+        BeginMovement(pending, marker.Position, QuestTeleportPhase.CorrectMarkerPosition, now);
+        return true;
+    }
+
+    internal unsafe bool StartNearestQuestTeleport()
+    {
+        var player = StaticUtils.LocalPlayer;
+        if (player is null)
+            return false;
+
+        if (!TryFindNearbyInteractable(player.Position, out var target, out var gameObject))
+        {
+            Svc.Chat.PrintError("附近没有找到可交互对象。");
+            return false;
+        }
+
+        var iconId = QuickTeleportQuestIcons.IsQuest(gameObject->NamePlateIconId)
+            ? gameObject->NamePlateIconId
+            : 71021u;
+        var marker = new QuickTeleportMarker(
+            target?.Name.TextValue ?? gameObject->NameString,
+            iconId,
+            gameObject->Position,
+            1f,
+            "最近可交互对象",
+            "可交互",
+            true,
+            true);
+        return StartQuestTeleport(marker);
+    }
+
+    internal bool CancelPendingInteraction()
+    {
+        var hadPendingOperation = pendingQuestTeleport is not null;
+        pendingQuestTeleport = null;
+        QuickTeleportIpc.StopPathfind();
+        return hadPendingOperation;
     }
 
     private unsafe void Scan(uint territoryId)
@@ -133,14 +223,14 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
         if (agentHud != null)
         {
             foreach (var marker in agentHud->MapMarkers.AsSpan())
-                AddDynamicMarker(marker, territoryId, "地图任务", mapMarkers, questMarkers);
+                AddDynamicMarker(marker, territoryId, "地图任务", mapMarkers, questMarkers, includeCurrentQuestMarker: true);
         }
 
         var agentMap = AgentMap.Instance();
         if (agentMap != null)
         {
             foreach (var marker in agentMap->EventMarkers.AsSpan())
-                AddDynamicMarker(marker, territoryId, "地图事件", mapMarkers, questMarkers);
+                AddDynamicMarker(marker, territoryId, "地图事件", mapMarkers, questMarkers, includeCurrentQuestMarker: false);
         }
 
         var activeQuests = GetActiveQuests();
@@ -281,7 +371,8 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
         uint territoryId,
         string source,
         ICollection<QuickTeleportMarker> mapMarkers,
-        ICollection<QuickTeleportMarker> questMarkers)
+        ICollection<QuickTeleportMarker> questMarkers,
+        bool includeCurrentQuestMarker)
     {
         if (marker.IconId == 0 || marker.IconId == 60490)
             return;
@@ -311,10 +402,11 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
         }
 
         var isQuest = QuickTeleportQuestIcons.IsQuest(marker.IconId);
+        var hasTexture = Svc.Texture.TryGetFromGameIcon(new GameIconLookup(marker.IconId), out _);
         var extraInfo = marker.RecommendedLevel > 0 ? $"推荐等级 {marker.RecommendedLevel}" : string.Empty;
         var result = new QuickTeleportMarker(
             name,
-            marker.IconId,
+            hasTexture ? marker.IconId : 60495u,
             position,
             radius,
             source,
@@ -322,10 +414,16 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
             isQuest,
             isQuest && QuickTeleportQuestIcons.IsCompletionMarker(marker.IconId));
 
-        if (isQuest)
-            questMarkers.Add(result);
-        else
-            mapMarkers.Add(result);
+        mapMarkers.Add(result);
+        if (includeCurrentQuestMarker &&
+            (QuickTeleportQuestIcons.IsCompletionMarker(marker.IconId) || !hasTexture))
+        {
+            questMarkers.Add(result with
+            {
+                Source = hasTexture ? "当前任务标记" : "当前任务标记（图标回退）",
+                CanInteract = true
+            });
+        }
     }
 
     private static unsafe Dictionary<uint, ActiveQuestInfo> GetActiveQuests()
@@ -380,22 +478,37 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
             foreach (var objectPointer in handler->EventObjects)
             {
                 var gameObject = objectPointer.Value;
-                if (gameObject == null || gameObject->RenderFlags != VisibilityFlags.None)
+                if (!IsMissionTarget(gameObject))
                     continue;
 
-                var canInteract = gameObject->TargetableStatus.HasFlag(ObjectTargetableFlags.IsTargetable);
                 questMarkers.Add(new QuickTeleportMarker(
                     quest.Name,
                     quest.IconId,
                     gameObject->Position,
                     1f,
-                    "活动任务对象",
-                    canInteract ? "可交互" : "暂不可交互",
+                    "当前任务对象",
+                    "可交互",
                     true,
-                    canInteract,
+                    true,
                     questRowId));
             }
         }
+    }
+
+    private static unsafe bool IsMissionTarget(GameObject* gameObject, bool allowAnyInteractable = false)
+    {
+        if (gameObject == null ||
+            gameObject->RenderFlags != VisibilityFlags.None ||
+            !gameObject->TargetableStatus.HasFlag(ObjectTargetableFlags.IsTargetable) ||
+            !gameObject->GetIsTargetable())
+            return false;
+
+        if (allowAnyInteractable)
+            return gameObject->ObjectKind is
+                (ObjectKind.EventNpc or ObjectKind.EventObj or ObjectKind.Treasure or
+                 ObjectKind.Aetheryte or ObjectKind.GatheringPoint);
+
+        return gameObject->ObjectKind is ObjectKind.EventNpc or ObjectKind.EventObj;
     }
 
     private static IEnumerable<QuickTeleportMarker> Deduplicate(IEnumerable<QuickTeleportMarker> markers)
@@ -417,98 +530,286 @@ internal sealed class QuickTeleportMarkerScanner : IDisposable
 
     private unsafe void OnFrameworkUpdate(IFramework _)
     {
-        var pending = pendingInteraction;
+        var pending = pendingQuestTeleport;
         if (pending is null)
             return;
 
         var now = Environment.TickCount64;
-        if (now < pending.NextAttempt)
-            return;
         if (now >= pending.Deadline)
         {
-            Svc.Chat.PrintError($"没有找到可交互的任务目标：{pending.Marker.Name}");
-            pendingInteraction = null;
+            Svc.Chat.PrintError($"任务传送超时，未能完成交互：{pending.Marker.Name}");
+            CancelPendingInteraction();
             return;
         }
+        if (now < pending.NextAttempt)
+            return;
         if (pending.TerritoryId != Svc.ClientState.TerritoryType)
         {
-            pendingInteraction = null;
+            CancelPendingInteraction();
             return;
         }
 
         try
         {
-            var gameObject = FindQuestObject(pending.Marker);
-            var player = StaticUtils.LocalPlayer;
-            if (gameObject == null || player is null)
+            if (HasEnteredEvent && pending.Phase == QuestTeleportPhase.InteractWithQuestTarget)
             {
-                pending.NextAttempt = now + 100;
+                pendingQuestTeleport = null;
+                QuickTeleportIpc.StopPathfind();
                 return;
             }
 
-            var objectPosition = gameObject->Position;
-            if (Vector3.DistanceSquared(player.Position, objectPosition) > 16f)
+            switch (pending.Phase)
             {
-                if (pending.PositionAdjustments++ < 2)
-                    StaticUtils.TeleportSmartInZone(objectPosition);
-
-                pending.NextAttempt = now + 120;
-                return;
+                case QuestTeleportPhase.WaitForVnavmesh:
+                    ProcessVnavmeshStart(pending, now);
+                    break;
+                case QuestTeleportPhase.WaitForMovement:
+                    ProcessMovementWait(pending, now);
+                    break;
+                case QuestTeleportPhase.CorrectMarkerPosition:
+                    CorrectMarkerPosition(pending, now);
+                    break;
+                case QuestTeleportPhase.InteractWithQuestTarget:
+                    ProcessQuestTarget(pending, now);
+                    break;
             }
-
-            var targetSystem = TargetSystem.Instance();
-            targetSystem->SetHardTarget(gameObject, true);
-            targetSystem->InteractWithObject(gameObject);
-            pendingInteraction = null;
         }
         catch (Exception exception)
         {
-            PluginLog.Warning($"与任务目标交互失败：{exception}");
-            pending.NextAttempt = now + 150;
+            PluginLog.Warning($"任务传送执行失败：{exception}");
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
         }
     }
 
-    private static unsafe GameObject* FindQuestObject(QuickTeleportMarker marker)
+    private static bool IsNearMarker(Vector3 playerPosition, QuickTeleportMarker marker)
     {
-        var activeQuests = GetActiveQuests();
-        if (activeQuests.Count == 0)
-            return null;
+        if (marker.Radius <= 1f)
+            return Vector3.Distance(playerPosition, marker.Position) <= 4f;
 
-        var eventFramework = EventFramework.Instance();
-        if (eventFramework == null)
-            return null;
+        return HorizontalDistance(playerPosition, marker.Position) <= marker.Radius;
+    }
 
-        GameObject* nearest = null;
-        var nearestDistance = float.MaxValue;
-        foreach (var handlerPointer in eventFramework->EventHandlerModule.EventHandlerMap.Values)
+    private static void BeginMovement(
+        PendingQuestTeleport pending,
+        Vector3 target,
+        QuestTeleportPhase phaseAfterMovement,
+        long now)
+    {
+        pending.MovementTarget = target;
+        pending.PhaseAfterMovement = phaseAfterMovement;
+        pending.UsesVnavmesh = ShouldUseVnavmesh(target) && QuickTeleportIpc.IsVnavmeshAvailable();
+
+        if (pending.UsesVnavmesh)
         {
-            var handler = handlerPointer.Value;
-            if (handler == null || handler->Info.EventId.ContentId != EventHandlerContent.Quest)
-                continue;
-
-            var questRowId = handler->Info.EventId.Id;
-            if (!activeQuests.ContainsKey(questRowId) ||
-                (marker.QuestRowId != 0 && marker.QuestRowId != questRowId))
-                continue;
-
-            foreach (var objectPointer in handler->EventObjects)
-            {
-                var gameObject = objectPointer.Value;
-                if (gameObject == null || gameObject->RenderFlags != VisibilityFlags.None ||
-                    !gameObject->TargetableStatus.HasFlag(ObjectTargetableFlags.IsTargetable))
-                    continue;
-
-                var distance = Vector3.DistanceSquared(marker.Position, gameObject->Position);
-                if (distance >= nearestDistance)
-                    continue;
-
-                nearestDistance = distance;
-                nearest = gameObject;
-            }
+            pending.Phase = QuestTeleportPhase.WaitForVnavmesh;
+            pending.NextAttempt = now;
+            return;
         }
 
-        return nearest;
+        StaticUtils.TeleportSmartInZone(target);
+        pending.Phase = QuestTeleportPhase.WaitForMovement;
+        pending.NextAttempt = now + StageDelayMilliseconds;
     }
+
+    private static bool ShouldUseVnavmesh(Vector3 target)
+    {
+        var player = StaticUtils.LocalPlayer;
+        if (player is null)
+            return false;
+
+        DiveTpTerritoryHelper.EnsureInitialized();
+        if (!Plugin.Configuration.DiveTpTerritories.Contains(Svc.ClientState.TerritoryType))
+            return false;
+
+        var distance = Vector3.Distance(player.Position, target);
+        var horizontalDistance = HorizontalDistance(player.Position, target);
+        return horizontalDistance <= VnavmeshPathfindThreshold &&
+               MathF.Abs(distance - horizontalDistance) < 3f;
+    }
+
+    private static void ProcessVnavmeshStart(PendingQuestTeleport pending, long now)
+    {
+        if (!QuickTeleportIpc.IsVnavmeshAvailable())
+        {
+            pending.UsesVnavmesh = false;
+            StaticUtils.TeleportSmartInZone(pending.MovementTarget);
+            pending.Phase = QuestTeleportPhase.WaitForMovement;
+            pending.NextAttempt = now + StageDelayMilliseconds;
+            return;
+        }
+
+        if (!QuickTeleportIpc.IsVnavmeshReady() || QuickTeleportIpc.IsPathfindInProgress())
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        if (!QuickTeleportIpc.TryPathfindAndMoveTo(
+                pending.MovementTarget,
+                Svc.Condition[ConditionFlag.InFlight]))
+        {
+            pending.UsesVnavmesh = false;
+            StaticUtils.TeleportSmartInZone(pending.MovementTarget);
+        }
+
+        pending.Phase = QuestTeleportPhase.WaitForMovement;
+        pending.NextAttempt = now + StageDelayMilliseconds;
+    }
+
+    private static unsafe void ProcessMovementWait(PendingQuestTeleport pending, long now)
+    {
+        if (!IsMovementReady() ||
+            (pending.UsesVnavmesh && QuickTeleportIpc.IsPathfindInProgress()))
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        pending.Phase = pending.PhaseAfterMovement;
+        pending.NextAttempt = now;
+    }
+
+    private static unsafe bool IsMovementReady()
+    {
+        if (StaticUtils.LocalPlayer is null ||
+            Svc.Condition[ConditionFlag.BetweenAreas] ||
+            Svc.Condition[ConditionFlag.BetweenAreas51])
+            return false;
+
+        var agentMap = AgentMap.Instance();
+        return agentMap == null || !agentMap->IsPlayerMoving;
+    }
+
+    private static void CorrectMarkerPosition(PendingQuestTeleport pending, long now)
+    {
+        if (pending.Marker.IsYAxisCorrect)
+            StaticUtils.TeleportSmartInZone(pending.Marker.Position);
+
+        var player = StaticUtils.LocalPlayer;
+        if (player is not null &&
+            StaticUtils.TryGetNearestVerticalCollision(player.Position, out var hitPosition))
+        {
+            StaticUtils.TeleportSmartInZone(hitPosition);
+        }
+
+        BeginInteractionWindow(pending, now);
+    }
+
+    private static void BeginInteractionWindow(PendingQuestTeleport pending, long now)
+    {
+        pending.Phase = QuestTeleportPhase.InteractWithQuestTarget;
+        pending.InteractionDeadline = now + InteractionWindowMilliseconds;
+        pending.NextAttempt = now + InteractionRetryMilliseconds;
+    }
+
+    private unsafe void ProcessQuestTarget(PendingQuestTeleport pending, long now)
+    {
+        if (now >= pending.InteractionDeadline)
+        {
+            Svc.Chat.PrintError($"任务传送已抵达目标点，但附近 1 秒内没有可交互对象：{pending.Marker.Name}");
+            CancelPendingInteraction();
+            return;
+        }
+
+        var player = StaticUtils.LocalPlayer;
+        if (player is null || !IsMovementReady())
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        if (!TryFindNearbyInteractable(player.Position, out var target, out var gameObject))
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        if (Svc.Condition[ConditionFlag.Jumping] || Svc.Condition[ConditionFlag.Jumping61])
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        Svc.Targets.Target = target;
+        if (Svc.Condition[ConditionFlag.Diving])
+        {
+            pending.NextAttempt = now + InteractionRetryMilliseconds;
+            return;
+        }
+
+        QuickTeleportIpc.TryUseEventItem();
+        var targetSystem = TargetSystem.Instance();
+        if (targetSystem != null && targetSystem->InteractWithObject(gameObject) != 0)
+        {
+            pendingQuestTeleport = null;
+            QuickTeleportIpc.StopPathfind();
+            return;
+        }
+
+        pending.NextAttempt = now + InteractionRetryMilliseconds;
+    }
+
+    private static bool IsWithinInteractionDistance(ObjectKind objectKind, float distance)
+    {
+        var maximumDistance = objectKind switch
+        {
+            ObjectKind.EventObj => 4.8f,
+            ObjectKind.EventNpc => 7f,
+            ObjectKind.Treasure => 4.8f,
+            ObjectKind.Aetheryte => 11f,
+            ObjectKind.GatheringPoint => 3f,
+            _ => 6f
+        };
+
+        return distance < maximumDistance;
+    }
+
+    private unsafe bool TryFindNearbyInteractable(
+        Vector3 playerPosition,
+        out IGameObject? target,
+        out GameObject* gameObject)
+    {
+        target = null;
+        gameObject = null;
+
+        var nearestDistance = float.MaxValue;
+        var localPlayerAddress = StaticUtils.LocalPlayer?.Address ?? 0;
+        foreach (var candidate in Svc.Objects)
+        {
+            if (candidate is null || candidate.Address == localPlayerAddress)
+                continue;
+
+            var candidatePointer = (GameObject*)candidate.Address;
+            if (!IsMissionTarget(candidatePointer, allowAnyInteractable: true))
+                continue;
+
+            var distance = Vector3.Distance(playerPosition, candidatePointer->Position);
+            if (!IsWithinInteractionDistance(candidatePointer->ObjectKind, distance))
+                continue;
+
+            var distanceSquared = distance * distance;
+            if (distanceSquared >= nearestDistance)
+                continue;
+
+            nearestDistance = distanceSquared;
+            target = candidate;
+            gameObject = candidatePointer;
+        }
+
+        return gameObject != null && target is not null;
+    }
+
+    private static float HorizontalDistance(Vector3 left, Vector3 right)
+    {
+        return Vector2.Distance(
+            new Vector2(left.X, left.Z),
+            new Vector2(right.X, right.Z));
+    }
+
+    private static bool HasEnteredEvent =>
+        Svc.Condition[ConditionFlag.OccupiedInEvent] ||
+        Svc.Condition[ConditionFlag.OccupiedInQuestEvent] ||
+        Svc.Condition[ConditionFlag.OccupiedInCutSceneEvent];
 
     private readonly record struct ActiveQuestInfo(string Name, uint IconId);
 

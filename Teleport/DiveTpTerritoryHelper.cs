@@ -11,16 +11,71 @@ internal static class DiveTpTerritoryHelper
 {
     private static readonly HashSet<uint> DrCnTcIntendedUses =
         [1, 18, 31, 41, 47, 48, 52, 53, 61];
+    private static bool initializedForSession;
 
     internal static void EnsureInitialized()
     {
-        var config = Plugin.Configuration;
-        if (config.DiveTpTerritoriesInitialized && config.DiveTpTerritories is not null)
+        if (initializedForSession)
             return;
 
-        config.DiveTpTerritories = BuildDrDefaultTerritories();
-        config.DiveTpTerritoriesInitialized = true;
-        config.Save();
+        var config = Plugin.Configuration;
+        var currentDefaults = BuildDrDefaultTerritories();
+        var changed = false;
+
+        config.DiveTpTerritories ??= new HashSet<uint>();
+        config.DiveTpDefaultTerritoriesSnapshot ??= new HashSet<uint>();
+
+        if (!config.DiveTpTerritoriesInitialized)
+        {
+            config.DiveTpTerritories = currentDefaults.ToHashSet();
+            config.DiveTpTerritoriesInitialized = true;
+            changed = true;
+        }
+        else if (config.DiveTpDefaultTerritoriesSnapshot.Count == 0)
+        {
+            // Legacy configs stored only the expanded defaults. Add a single newly appended
+            // territory when the saved set is otherwise still exactly the old default set.
+            var missingDefaults = currentDefaults.Except(config.DiveTpTerritories).ToArray();
+            var hasCustomTerritories = config.DiveTpTerritories.Except(currentDefaults).Any();
+            var savedMaximum = config.DiveTpTerritories.Count == 0
+                ? 0u
+                : config.DiveTpTerritories.Max();
+            if (!hasCustomTerritories &&
+                missingDefaults.Length == 1 &&
+                missingDefaults[0] > savedMaximum)
+            {
+                changed |= config.DiveTpTerritories.Add(missingDefaults[0]);
+            }
+        }
+        else if (!config.DiveTpDefaultTerritoriesSnapshot.SetEquals(currentDefaults))
+        {
+            var userRemoved = config.DiveTpDefaultTerritoriesSnapshot
+                                    .Except(config.DiveTpTerritories)
+                                    .ToHashSet();
+            var userAdded = config.DiveTpTerritories
+                                  .Except(config.DiveTpDefaultTerritoriesSnapshot)
+                                  .ToHashSet();
+            var synchronizedTerritories = currentDefaults
+                                           .Except(userRemoved)
+                                           .Concat(userAdded)
+                                           .ToHashSet();
+
+            if (!config.DiveTpTerritories.SetEquals(synchronizedTerritories))
+            {
+                config.DiveTpTerritories = synchronizedTerritories;
+                changed = true;
+            }
+        }
+
+        if (!config.DiveTpDefaultTerritoriesSnapshot.SetEquals(currentDefaults))
+        {
+            config.DiveTpDefaultTerritoriesSnapshot = currentDefaults;
+            changed = true;
+        }
+
+        initializedForSession = true;
+        if (changed)
+            config.Save();
     }
 
     internal static HashSet<uint> BuildDrDefaultTerritories()
@@ -33,7 +88,9 @@ internal static class DiveTpTerritoryHelper
 
     internal static void ResetToDrDefaults()
     {
-        Plugin.Configuration.DiveTpTerritories = BuildDrDefaultTerritories();
+        var currentDefaults = BuildDrDefaultTerritories();
+        Plugin.Configuration.DiveTpTerritories = currentDefaults.ToHashSet();
+        Plugin.Configuration.DiveTpDefaultTerritoriesSnapshot = currentDefaults;
         Plugin.Configuration.DiveTpTerritoriesInitialized = true;
         Plugin.Configuration.Save();
     }

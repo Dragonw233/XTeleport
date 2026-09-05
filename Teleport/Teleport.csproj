@@ -3,7 +3,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <Authors>Uiharu</Authors>
-        <Version>7.0.0.19</Version>
+        <Version>7.0.0.25</Version>
         <Description>传送</Description>
         <Configurations>Debug;Release;Release-Pro</Configurations>
     </PropertyGroup>
@@ -93,6 +93,9 @@
         <None Include="Teleport.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>
+        <EmbeddedResource Include="..\icon-512.jpg"
+                          Link="Resources\icon-512.jpg"
+                          LogicalName="Teleport.PluginIcon.jpg" />
     </ItemGroup>
 
     <ItemGroup>

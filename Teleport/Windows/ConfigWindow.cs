@@ -334,11 +334,11 @@ public class ConfigWindow : Window, IDisposable
         ImGui.Indent();
 
         var useSmartDiveTp = Plugin.Configuration.UseDivePacketTpInQuickWindow;
-        if (ImGui.Checkbox("DR 智能潜水TP", ref useSmartDiveTp))
+        if (ImGui.Checkbox("智能潜水TP", ref useSmartDiveTp))
         {
             if (useSmartDiveTp && !Plugin.GetActivationPro())
             {
-                Svc.Chat.PrintError("DR 智能潜水TP需要先通过码2验证。");
+                Svc.Chat.PrintError("智能潜水TP需要先通过码2验证。");
                 useSmartDiveTp = false;
             }
 
@@ -380,7 +380,7 @@ public class ConfigWindow : Window, IDisposable
         }
 
         ImGui.SameLine();
-        if (ImGui.Button("恢复 DR 默认表"))
+        if (ImGui.Button("恢复默认表"))
         {
             DiveTpTerritoryHelper.ResetToDrDefaults();
             RefreshDiveTpTerritoryInput();

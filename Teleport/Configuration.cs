@@ -26,6 +26,7 @@ namespace Teleport
         public float QuickTpOffsetDistance { get; set; } = 5f;
         public bool DiveTpTerritoriesInitialized { get; set; } = false;
         public HashSet<uint> DiveTpTerritories { get; set; } = new();
+        public HashSet<uint> DiveTpDefaultTerritoriesSnapshot { get; set; } = new();
         public bool UseSkillSpeed { get; set; } = false;
         public bool UseSpellSpeed { get; set; } = false;
         public ushort SkillSpeed { get; set; } = 400;

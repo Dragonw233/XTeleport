@@ -102,9 +102,11 @@ English: The plugin registers a relatively large command surface; these are the 
 | --- | --- | --- |
 | `/tpmain` | 打开主界面 | Open the main window |
 | `/tpconfig` | 打开设置界面 | Open the config window |
+| `/tpflag` | 传送到地图旗标，超过 10 米时使用潜水发包 TP | Teleport to the map flag; uses dive-packet TP beyond 10 meters |
 | `/stp` | 带地图校验的安全传送 | Safe teleport with territory validation |
 | `/stp2` | 使用 `x z y id` 顺序的安全传送 | Safe teleport using `x z y id` order |
 | `/ftp` | 不校验地图 ID 的传送 | Teleport without territory validation |
+| `/tpdive x y z` | 使用潜水发包 TP 传送，需要码 2 | Dive-packet teleport to the specified coordinates; requires code 2 |
 | `/ftptar` | 将目标传送到指定位置 | Teleport the current target to a position |
 | `/ftptome` | 将目标拉到自己身边 | Pull the current target to your position |
 | `/ftptotar` | 将自己传送到目标位置 | Teleport yourself to the current target |

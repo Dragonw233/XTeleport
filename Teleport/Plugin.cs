@@ -14,6 +14,7 @@ using ECommons.DalamudServices;
 using Dalamud.Bindings.ImGui;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Text.RegularExpressions;
@@ -37,6 +38,19 @@ namespace Teleport
 
         // 打开快捷传送面板
         private const string OpenQuickTeleportPanel = "/tpquick";
+
+        // 快捷传送面板功能
+        private const string TP2Flag = "/tpflag";
+        private const string TPOffset = "/tpoffset";
+        private const string TP2SavedPoint = "/tppoint";
+        private const string TP2MapMarker = "/tpmarker";
+        private const string TP2QuestMarker = "/tpquest";
+        private const string TP2Ground = "/tpground";
+        private const string TPBack = "/tpback";
+        private const string TPAbort = "/tpabort";
+
+        // 使用潜水发包 TP 传送自己到 x y z
+        private const string TPDive = "/tpdive";
 
         // 传送自己到x y z，并且验证地图id
         private const string TPMeSafe = "/stp";
@@ -106,7 +120,16 @@ namespace Teleport
         {
             { OpenMainWindow, "打开主页面" },
             { OpenConfigWindow, "打开设置页面" },
-            { OpenQuickTeleportPanel, "打开快捷传送面板" },
+            { OpenQuickTeleportPanel, "格式：/tpquick [pos|list|map|quest|target|commands]，开关快捷传送面板或直接打开指定页面" },
+            { TP2Flag, "传送到当前地图旗标，距离超过10米时默认使用潜水发包TP（需要码2）" },
+            { TPOffset, "格式：/tpoffset <x|y|z> <距离>，按世界坐标轴相对移动，距离可为负数" },
+            { TP2SavedPoint, "格式：/tppoint <序号|名称>，传送到当前地图列表中的收藏点" },
+            { TP2MapMarker, "格式：/tpmarker <序号|名称>，传送到扫描出的地图标记" },
+            { TP2QuestMarker, "格式：/tpquest <序号|名称>，传送到扫描出的任务目标并尝试交互；输入 0 直接处理最近任务对象" },
+            { TP2Ground, "传送到当前位置最近的垂直碰撞面，用于贴近地面" },
+            { TPBack, "返回快捷传送面板记录的上一个位置" },
+            { TPAbort, "取消快捷传送面板中正在执行的任务传送、交互与 vnavmesh 寻路" },
+            { TPDive, "格式：/tpdive x y z，使用潜水发包TP传送到指定坐标，需要码2" },
             { TPMeSafe, "格式：/stp x y z id，将自己传送到指定坐标，只有当前地图id与输入相同时才会进行传送" },
             { TPMeSafeXZY, "格式：/stp2 x z y id，将自己传送到指定坐标，只有当前地图id与输入相同时才会进行传送，这个命令是为了兼容fpt的坐标格式" },
             { TPMeUnsafe, "格式：/ftp x y z，强制将自己传送到指定坐标，不验证地图id" },
@@ -139,9 +162,9 @@ namespace Teleport
 
         private MainWindow MainWindow { get; init; }
         private XCountWindow XCountWindow { get; init; }
-        private TPListWindow TPListWindow { get; init; }
 
         private QuickTPWindow QuickTPWindow { get; init; }
+        private QuickTPFloatingWindow QuickTPFloatingWindow { get; init; }
         private PartyListTeleportOverlay PartyListTeleportOverlay { get; init; }
 
         // 判断地图
@@ -219,18 +242,19 @@ namespace Teleport
             Speed = 1;
             Configuration = Svc.PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
             Configuration.Initialize(Svc.PluginInterface);
+            DiveTpTerritoryHelper.EnsureInitialized();
             PluginLog.Log($"当前硬件id为：{MacId}");
             ConfigWindow = new ConfigWindow(this);
             MainWindow = new MainWindow(this);
             XCountWindow = new XCountWindow();
-            TPListWindow = new TPListWindow();
             QuickTPWindow = new QuickTPWindow(this);
+            QuickTPFloatingWindow = new QuickTPFloatingWindow(QuickTPWindow);
             PartyListTeleportOverlay = new PartyListTeleportOverlay();
             WindowSystem.AddWindow(ConfigWindow);
             WindowSystem.AddWindow(MainWindow);
             WindowSystem.AddWindow(XCountWindow);
-            WindowSystem.AddWindow(TPListWindow);
             WindowSystem.AddWindow(QuickTPWindow);
+            WindowSystem.AddWindow(QuickTPFloatingWindow);
             foreach (var (command, helpMessage) in CommandsDictionary)
             {
                 Svc.Commands.AddHandler(command, new CommandInfo(OnCommand)
@@ -459,7 +483,6 @@ namespace Teleport
             ConfigWindow.Dispose();
             MainWindow.Dispose();
             QuickTPWindow.Dispose();
-            TPListWindow.Dispose();
             SpeedTesk.Dispose();
             ECommonsMain.Dispose();
             foreach (var command in CommandsDictionary)
@@ -583,7 +606,17 @@ namespace Teleport
 
             if (OpenQuickTeleportPanel.Equals(command))
             {
-                QuickTPWindow.TogglePanel();
+                if (string.IsNullOrWhiteSpace(args))
+                    QuickTPWindow.TogglePanel();
+                else
+                    QuickTPWindow.OpenPage(args);
+
+                return;
+            }
+
+            if (TPAbort.Equals(command))
+            {
+                QuickTPWindow.CancelPendingOperation();
                 return;
             }
 
@@ -597,6 +630,69 @@ namespace Teleport
             if (StaticUtils.LocalPlayer == null)
             {
                 PluginLog.Error("当前没有角色，无法传送");
+                return;
+            }
+
+            if (TP2Flag.Equals(command))
+            {
+                QuickTPWindow.TeleportToFlagCommand();
+                return;
+            }
+
+            if (TPOffset.Equals(command))
+            {
+                QuickTPWindow.TeleportByOffsetCommand(args);
+                return;
+            }
+
+            if (TP2SavedPoint.Equals(command))
+            {
+                QuickTPWindow.TeleportToSavedPointCommand(args);
+                return;
+            }
+
+            if (TP2MapMarker.Equals(command))
+            {
+                QuickTPWindow.TeleportToMarkerCommand(args, quests: false);
+                return;
+            }
+
+            if (TP2QuestMarker.Equals(command))
+            {
+                QuickTPWindow.TeleportToMarkerCommand(args, quests: true);
+                return;
+            }
+
+            if (TP2Ground.Equals(command))
+            {
+                QuickTPWindow.TeleportToGroundCommand();
+                return;
+            }
+
+            if (TPBack.Equals(command))
+            {
+                QuickTPWindow.TeleportBackCommand();
+                return;
+            }
+
+            if (TPDive.Equals(command))
+            {
+                var coordinates = args.Split(
+                    ' ',
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (coordinates.Length != 3 ||
+                    !float.TryParse(coordinates[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ||
+                    !float.TryParse(coordinates[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y) ||
+                    !float.TryParse(coordinates[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var z) ||
+                    !float.IsFinite(x) ||
+                    !float.IsFinite(y) ||
+                    !float.IsFinite(z))
+                {
+                    Svc.Chat.PrintError("格式：/tpdive <x> <y> <z>。");
+                    return;
+                }
+
+                StaticUtils.TeleportMeByDivePacket(x, y, z);
                 return;
             }
 
@@ -680,14 +776,7 @@ namespace Teleport
             // 传送自身到目标坐标
             if (TPMeToTarget.Equals(command))
             {
-                if (StaticUtils.CurrentTarget == null)
-                {
-                    Svc.Chat.PrintError("请先选中目标");
-                    return;
-                }
-
-                var tarpos = StaticUtils.CurrentTarget.Position;
-                StaticUtils.TeleportMe(tarpos);
+                QuickTPWindow.TeleportToTargetCommand();
                 return;
             }
 
@@ -721,7 +810,7 @@ namespace Teleport
             // 传送到鼠标位置
             if (TP2Mouse.Equals(command))
             {
-                StaticUtils.MoveToMousePos();
+                QuickTPWindow.TeleportToMouseCommand();
                 return;
             }
 
@@ -742,7 +831,7 @@ namespace Teleport
             // 传送到标点
             if (TP2Mark.Equals(command))
             {
-                StaticUtils.TP2WayMark(args);
+                QuickTPWindow.TeleportToWaymarkCommand(args);
                 return;
             }
 
@@ -901,11 +990,12 @@ namespace Teleport
 
         internal void DrawUI()
         {
+            QuickTPFloatingWindow.IsOpen = true;
             WindowSystem.Draw();
             PartyListTeleportOverlay.Draw();
         }
 
-        internal void DrawList() => TPListWindow.Toggle();
+        internal void DrawList() => QuickTPWindow.OpenSavedPointsPage(showAll: true);
 
         internal void DrawMain() => MainWindow.Toggle();
 

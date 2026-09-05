@@ -17,6 +17,7 @@ using FFXIVClientStructs.FFXIV.Client.Network;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Lumina.Text.ReadOnly;
 using System.Collections.Generic;
 
@@ -76,7 +77,7 @@ namespace Teleport
         #region 潜水发包 TP
 
         // 抓包模板（坐标在 0x34/0x38/0x3C 注入）：
-        //   0x00: 0F 01 ...  外层 opcode 0x010F
+        //   0x00:             外层 opcode，由 TeleportProtected 从客户端动态扫描
         //   0x08: 30 ...     固定 0x30 (48)
         //   0x10: 00 ...
         //   0x20: 5F 02 ...  内层 opcode 0x025F
@@ -197,6 +198,33 @@ namespace Teleport
             }
 
             TeleportMe(pos);
+        }
+
+        internal static bool TryGetNearestVerticalCollision(Vector3 position, out Vector3 hitPosition)
+        {
+            const float maxDistance = 1000f;
+            var downOrigin = position + new Vector3(0f, 0.5f, 0f);
+            var hasDownHit = BGCollisionModule.RaycastMaterialFilter(
+                downOrigin,
+                -Vector3.UnitY,
+                out var downHit,
+                maxDistance);
+            var hasUpHit = BGCollisionModule.RaycastMaterialFilter(
+                position,
+                Vector3.UnitY,
+                out var upHit,
+                maxDistance);
+
+            if (!hasDownHit && !hasUpHit)
+            {
+                hitPosition = position;
+                return false;
+            }
+
+            hitPosition = hasDownHit && hasUpHit
+                ? (downHit.Distance <= upHit.Distance ? downHit.Point : upHit.Point)
+                : (hasDownHit ? downHit.Point : upHit.Point);
+            return true;
         }
 
         internal static void TeleportMe(float x, float y, float z)
