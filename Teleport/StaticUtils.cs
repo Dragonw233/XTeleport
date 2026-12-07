@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Dalamud;
@@ -111,6 +111,50 @@ namespace Teleport
             if (!CanTeleportInCurrentState(requireProActivation: true))
                 return;
 
+            // 坐骑（含飞行）状态下潜水包的 sig 不生效，发包会被丢掉。
+            // 这里先把玩家直接压到脚下地面、再下坐骑，然后才发包 ——
+            // 不等自由落体，也不用玩家自己记得先下坐骑。
+            if (Svc.Condition[ConditionFlag.Mounted] || Svc.Condition[ConditionFlag.InFlight])
+            {
+                Svc.Chat.Print("[潜水TP] 先落回地面并下坐骑…");
+
+                var position = LocalPlayer.Position;
+
+                // 向下找最近的地面，直接把 Y 写过去（比等掉落快得多）。
+                if (TryGetNearestVerticalCollision(position, out var ground) && ground.Y < position.Y - 1f)
+                {
+                    PluginLog.Debug($"[潜水TP] 落地：{position.Y:F1} → {ground.Y:F1}");
+                    TP4FlyDive(position.X, ground.Y, position.Z);
+                }
+
+                // 已经贴着地面了再下坐骑，避免在空中下坐骑触发一段自由落体。
+                if (Svc.Condition[ConditionFlag.Mounted])
+                    Svc.Commands.ProcessCommand("/mount");
+
+                Svc.Framework.RunOnTick(() =>
+                {
+                    if (LocalPlayer is null)
+                        return;
+
+                    if (Svc.Condition[ConditionFlag.Mounted])
+                    {
+                        Svc.Chat.PrintError("[潜水TP] 还没下坐骑，请手动下坐骑后再试（坐骑状态下发包会失效）。");
+                        return;
+                    }
+
+                    SendDivePacket(x, y, z);
+                }, TimeSpan.FromMilliseconds(1200));
+                return;
+            }
+
+            SendDivePacket(x, y, z);
+        }
+
+        private static void SendDivePacket(float x, float y, float z)
+        {
+            if (LocalPlayer is null)
+                return;
+
             var packet = Svc.Condition[ConditionFlag.Diving]
                 ? BuildDiveStartPacket(x, y, z)
                 : BuildDiveTpPacket(x, y, z);
@@ -133,15 +177,15 @@ namespace Teleport
 
             if (requireProActivation)
             {
-                if (!Plugin.GetActivationPro())
+                if (!Plugin.AllowsDiveTp)
                 {
-                    Svc.Chat.PrintError("潜水发包TP需要先通过码2验证。");
+                    Svc.Chat.PrintError("潜水发包TP当前未开通（需要码2，或云端授权里的「潜水传送包」功能）。");
                     return false;
                 }
             }
-            else if (!Plugin.GetActivation())
+            else if (!Plugin.AllowsNormalTp)
             {
-                Svc.Chat.PrintError("请先激活，/tpconfig打开激活界面");
+                Svc.Chat.PrintError("请先激活：/tpconfig 打开激活界面，或 /tpauth refresh 云授权");
                 return false;
             }
 
@@ -173,7 +217,10 @@ namespace Teleport
             setPosition((long)address, x, y, z);
         }
 
-        internal static bool CanUsePartyTeleport() => LocalPlayer != null && Plugin.GetActivationPro();
+        // 组队传送的实现本身就是发潜水包，所以云端除了 PartyTeleport 还得有 DivePacketTeleport，
+        // 否则按钮能点、点下去却被潜水门禁拦住，体验上讲不通。
+        internal static bool CanUsePartyTeleport() =>
+            LocalPlayer != null && Plugin.AllowsPartyTp && Plugin.AllowsDiveTp;
 
         internal static void TeleportMe(Vector3 pos) => TeleportMe(pos.X, pos.Y, pos.Z);
 
@@ -185,7 +232,7 @@ namespace Teleport
 
             if (Plugin.Configuration.UseDivePacketTpInQuickWindow)
             {
-                if (!Plugin.GetActivationPro())
+                if (!Plugin.AllowsDiveTp)
                 {
                     Plugin.Configuration.UseDivePacketTpInQuickWindow = false;
                     Plugin.Configuration.Save();

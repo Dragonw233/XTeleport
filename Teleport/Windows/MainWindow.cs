@@ -172,15 +172,15 @@ public class MainWindow : Window, IDisposable
                 //潜水调试按钮
                 ImGui.Separator();
                 ImGui.TextColored(ImGuiColors.DalamudYellow, "潜水发包TP调试");
-                if (!Plugin.GetActivationPro())
+                if (!Plugin.AllowsDiveTp)
                 {
-                    ImGui.TextColored(ImGuiColors.DPSRed, "使用潜水发包TP需要先完成码2验证");
+                    ImGui.TextColored(ImGuiColors.DPSRed, "潜水发包TP当前未开通（需要码2，或云端授权的「潜水传送包」功能）");
                 }
                 if (ImGui.Button("潜水发包TP（上方坐标）"))
                 {
-                    if (!Plugin.GetActivationPro())
+                    if (!Plugin.AllowsDiveTp)
                     {
-                        Svc.Chat.PrintError("潜水发包TP需要先通过码2验证。");
+                        Svc.Chat.PrintError("潜水发包TP当前未开通（需要码2，或云端授权里的「潜水传送包」功能）。");
                     }
                     else
                     {
@@ -190,9 +190,9 @@ public class MainWindow : Window, IDisposable
                 ImGui.SameLine();
                 if (ImGui.Button("潜水发包TP（当前坐标）"))
                 {
-                    if (!Plugin.GetActivationPro())
+                    if (!Plugin.AllowsDiveTp)
                     {
-                        Svc.Chat.PrintError("潜水发包TP需要先通过码2验证。");
+                        Svc.Chat.PrintError("潜水发包TP当前未开通（需要码2，或云端授权里的「潜水传送包」功能）。");
                     }
                     else
                     {

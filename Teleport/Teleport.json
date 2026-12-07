@@ -2,7 +2,7 @@
   "Author": "Uiharu,NiGuangOwO,Tabris",
   "Name": "XTeleportOnline",
   "InternalName": "Teleport",
-  "AssemblyVersion": "7.0.0.25",
+  "AssemblyVersion": "7.0.0.26",
   "Description": "基于初春佬的 XTP 项目更新修复版。",
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/Dragonw233/XTeleport",
@@ -20,7 +20,7 @@
   "LoadPriority": 0,
   "IconUrl": "https://raw.githubusercontent.com/Dragonw233/XTeleport/main/icon-512.jpg",
   "Punchline": "XTeleportOnline",
-  "Changelog": "新增快捷传送悬浮入口与多页面板，支持全部地图列表管理、贴地传送、快捷命令、任务目标自动寻路交互及配置兼容优化。",
+  "Changelog": "新增云授权，可在设置查看已开通功能和到期时间；旧版激活码默认停用。新增需单独授权的遥控房间，支持创建、加入、复制邀请、同地图集合和跟随。",
   "AcceptsFeedback": true,
   "MakeZip": true
 }

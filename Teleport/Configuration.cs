@@ -14,6 +14,33 @@ namespace Teleport
         public uint EasyTPMap { get; set; } = 0;
         public string LocalActivation { get; set; } = "";
         public string LocalActivationPro { get; set; } = "";
+
+        // 旧版手动发码（码1/码2）默认停用：功能由云授权的 features 决定。
+        // 只有显式打开这个开关，本地激活码才重新参与判定（用于保留旧渠道时）。
+        public bool LegacyLocalActivationEnabled { get; set; } = false;
+
+        // ── 云授权（POST /v1/register 自动注册）────────────────────────────
+        // installationId 只在第一次启动时生成一次，之后永久固定。
+        // 每次启动都重新生成会被服务端当成新机器，几次就占满设备名额。
+        public string InstallationId { get; set; } = "";
+        public bool CloudAuthEnabled { get; set; } = true;
+
+        // 上一次的服务端结论，用于断网/重启后保持可用（绝不能把「断网」当「被封」）。
+        public string CloudAuthStatus { get; set; } = "";
+        public string CloudAuthMessage { get; set; } = "";
+        public string CloudAuthPlayerName { get; set; } = "";
+        public string CloudAuthLicenseId { get; set; } = "";
+        public string[] CloudAuthFeatures { get; set; } = Array.Empty<string>();
+        public string CloudAuthCheckedAtUtc { get; set; } = "";
+        public string CloudAuthExpiresAtUtc { get; set; } = "";
+
+        // ── 遥控房间（多人联动传送）──────────────────────────────────────────
+        // 遥控功能位（RemoteControl）默认不发放，由管理员在后台按许可证勾选；
+        // 这里只存玩家自己的使用偏好，存不了任何能绕过服务器判定的东西。
+        public string RoomLastCode { get; set; } = "";
+        public bool RoomFollowPreferred { get; set; } = false;
+        public bool RoomChatTriggerEnabled { get; set; } = true;
+        public string RoomChatTriggerKeyword { get; set; } = "!xtp gather";
         // 传送列表
         public List<TPList> TPLists { get; set; } = new List<TPList>();
         // 解析聊天

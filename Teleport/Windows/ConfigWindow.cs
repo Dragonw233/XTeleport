@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
+using Teleport.CloudAuth;
 
 namespace Teleport.Windows;
 
@@ -51,6 +52,7 @@ public class ConfigWindow : Window, IDisposable
         }
 
         DrawQuickTeleportSettings();
+        DrawCloudAuthSettings();
 
         var canFlay = StaticUtils.PosPtr4FlyDive != IntPtr.Zero;
 
@@ -247,12 +249,28 @@ public class ConfigWindow : Window, IDisposable
             }
         }
 
-        if (ImGui.CollapsingHeader("激活码###"))
+        if (ImGui.CollapsingHeader("旧版激活码（默认停用）###"))
         {
-            // 展示机器码
+            var legacyOn = Configuration.LegacyLocalActivationEnabled;
+            if (ImGui.Checkbox("启用旧版激活码（码1 / 码2）", ref legacyOn))
+            {
+                Configuration.LegacyLocalActivationEnabled = legacyOn;
+                Configuration.Save();
+                // 开关一变就按新口径重算，否则界面上还是旧结论。
+                Plugin.CheckNekoVerifier();
+            }
+
+            ImGui.TextColored(legacyOn ? ImGuiColors.DalamudYellow : ImGuiColors.ParsedGrey,
+                legacyOn
+                    ? "已启用：本地码或云端 features 任意一条通过即可使用。"
+                    : "已停用：功能只由云授权的 features 决定，本地码不再生效。");
+
+            if (!legacyOn)
+                ImGui.BeginDisabled();
+
+            // 展示机器码（申请旧码时要用）
             ImGui.Text($"机器码：{Plugin.MacId}");
             ImGui.SameLine();
-            // 复制机器码
             if (ImGui.Button("复制机器码"))
             {
                 ImGui.SetClipboardText(Plugin.MacId);
@@ -265,7 +283,6 @@ public class ConfigWindow : Window, IDisposable
                 ImGui.SetClipboardText(Plugin.MacIdV2);
             }
 
-            // 激活码
             var activation = Configuration.LocalActivation;
             if (ImGui.InputText("激活码", ref activation, 500))
             {
@@ -280,30 +297,19 @@ public class ConfigWindow : Window, IDisposable
                 Configuration.Save();
             }
 
-            if (Plugin.GetActivationLocal())
-            {
-                ImGui.TextColored(ImGuiColors.HealerGreen, "你激活了激活码1，你是初春的朋友~");
-            }
+            ImGui.TextColored(Plugin.AllowsNormalTp ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
+                              Plugin.AllowsNormalTp ? "普通传送：可用" : "普通传送：不可用");
+            ImGui.SameLine();
+            ImGui.TextColored(Plugin.AllowsDiveTp ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
+                              Plugin.AllowsDiveTp ? "潜水传送：可用" : "潜水传送：不可用");
+            ImGui.SameLine();
+            ImGui.TextColored(Plugin.AllowsPartyTp ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
+                              Plugin.AllowsPartyTp ? "组队传送：可用" : "组队传送：不可用");
 
-            if (Plugin.GetActivationPro())
-            {
-                ImGui.TextColored(ImGuiColors.TankBlue, "你激活了激活码2，你为中文插件领域做出过某些贡献~");
-            }
-            
-            ImGui.TextColored(Plugin.GetActivationLocal() ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
-                              Plugin.GetActivationLocal() ? "已激活1" : "未激活1");
-            ImGui.SameLine();
-            ImGui.TextColored(Plugin.GetActivationPro() ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
-                              Plugin.GetActivationPro() ? "已激活2" : "未激活2");
-            ImGui.SameLine();
-            // 验证
             if (ImGui.Button("一键验证"))
             {
-                Plugin.CheckActivation();
-                Plugin.CheckActivationPro();
                 Plugin.CheckNekoVerifier();
             }
-            // 从剪切板粘贴激活码
             ImGui.SameLine();
             if (ImGui.Button("从剪切板粘贴激活码"))
             {
@@ -314,12 +320,82 @@ public class ConfigWindow : Window, IDisposable
                     Configuration.Save();
                 }
             }
-            // 增加DC链接
-            ImGui.TextColored(ImGuiColors.DPSRed, "潜水功能需要激活码2，请在各个渠道获取我的联系方式发送码2机器码获取~");
-            ImGui.SameLine();
+
+            if (!legacyOn)
+                ImGui.EndDisabled();
+
+            ImGui.TextColored(ImGuiColors.DPSRed,
+                "旧版激活码默认停用，现在走「云授权（自动注册）」那一块；要恢复旧渠道再打开上面的开关。");
         }
 
 
+    }
+
+    /// <summary>
+    /// 云授权状态展示。只显示对玩家有意义的结论；服务器地址、productKey、
+    /// installationId 等配置硬编码在混淆程序集里，不在界面上暴露。
+    /// </summary>
+    private void DrawCloudAuthSettings()
+    {
+        if (!ImGui.CollapsingHeader("云授权###cloudauth"))
+            return;
+
+        var state = CloudAuthGate.State;
+        var authenticated = state.IsAuthenticated;
+
+        ImGui.TextColored(
+            authenticated ? ImGuiColors.HealerGreen : ImGuiColors.DPSRed,
+            authenticated ? "已授权" : CloudAuthStatusText.Describe(state.Status));
+
+        if (!string.IsNullOrWhiteSpace(state.PlayerName))
+            ImGui.Text($"角色：{state.PlayerName}");
+
+        if (authenticated)
+        {
+            ImGui.Text($"功能：{CloudAuthGate.DescribeFeatures()}");
+
+            var daysLeft = state.DaysUntilExpiry;
+            var expiryColor = daysLeft is { } d && d <= 0
+                ? ImGuiColors.DPSRed
+                : daysLeft is { } soon && soon <= 7
+                    ? ImGuiColors.DalamudYellow
+                    : ImGuiColors.HealerGreen;
+
+            if (state.ExpiresAt is not null)
+                ImGui.TextColored(expiryColor, $"到期时间：{CloudAuthGate.DescribeExpiry()}");
+            else
+                ImGui.TextColored(ImGuiColors.DalamudYellow, "到期时间：服务端未下发");
+
+            if (daysLeft is { } days && days > 0 && days <= 7)
+                ImGui.TextColored(ImGuiColors.DalamudYellow, $"剩余 {days} 天，请及时续期");
+        }
+        else if (!string.IsNullOrWhiteSpace(state.Message))
+        {
+            ImGui.TextWrapped($"说明：{state.Message}");
+        }
+
+        ImGui.Spacing();
+
+        if (Plugin.CloudAuthBusy)
+        {
+            ImGui.TextColored(ImGuiColors.DalamudYellow, "正在刷新…");
+        }
+        else if (ImGui.Button("立即刷新授权"))
+        {
+            _ = Plugin.RefreshCloudAuthAsync("手动刷新", notifyInChat: true);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("打开授权验证页面"))
+        {
+            _ = Plugin.OpenVerifyPageAsync();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("打开遥控房间"))
+        {
+            plugin.DrawRoomUI();
+        }
     }
 
     private static void DrawQuickTeleportSettings()
@@ -336,9 +412,9 @@ public class ConfigWindow : Window, IDisposable
         var useSmartDiveTp = Plugin.Configuration.UseDivePacketTpInQuickWindow;
         if (ImGui.Checkbox("智能潜水TP", ref useSmartDiveTp))
         {
-            if (useSmartDiveTp && !Plugin.GetActivationPro())
+            if (useSmartDiveTp && !Plugin.AllowsDiveTp)
             {
-                Svc.Chat.PrintError("智能潜水TP需要先通过码2验证。");
+                Svc.Chat.PrintError("智能潜水TP当前未开通（需要码2，或云端授权里的「潜水传送包」功能）。");
                 useSmartDiveTp = false;
             }
 

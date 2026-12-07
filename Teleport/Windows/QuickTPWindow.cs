@@ -203,9 +203,9 @@ public sealed class QuickTPWindow : Window, IDisposable
         var useDivePacket = config.UseDivePacketTpInQuickWindow;
         if (ImGui.Checkbox("智能潜水TP", ref useDivePacket))
         {
-            if (useDivePacket && !Plugin.GetActivationPro())
+            if (useDivePacket && !Plugin.AllowsDiveTp)
             {
-                Svc.Chat.PrintError("智能潜水TP需要先通过码2验证。");
+                Svc.Chat.PrintError("智能潜水TP当前未开通（需要码2，或云端授权里的「潜水传送包」功能）。");
                 useDivePacket = false;
             }
 

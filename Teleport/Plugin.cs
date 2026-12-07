@@ -18,8 +18,13 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Timers;
 using ECommons.Logging;
+using Lumina.Excel.Sheets;
+using Dalamud.Utility;
+using Teleport.CloudAuth;
 using Teleport.Windows;
 
 namespace Teleport
@@ -115,6 +120,13 @@ namespace Teleport
         // 自由移动
         private const string FreeMove = "/xtpfreemove";
 
+        // 云授权：刷新 / 查看状态
+        private const string CloudAuthCommand = "/tpauth";
+
+        // 遥控房间（多人联动传送）。命令名只在 RoomController 里定义一次，
+        // 窗口里的复制按钮也从那里取，避免出现「复制的命令和真实命令不一致」。
+        private const string RoomCommand = RoomController.CommandName;
+
         // 储存命令和帮助
         internal Dictionary<string, string> CommandsDictionary = new()
         {
@@ -150,13 +162,19 @@ namespace Teleport
             { TPFace, "格式：/tpface 0~360 传送距离，基于面向的传送，详见主界面中“面向调整”部分" },
             { RealAntiKick, $"格式：{RealAntiKick} on/off，需要码2，真正防击退，不许短时间内连续开关，否则后果自负" },
             { ActionNoMove, $"格式：{ActionNoMove} on/off，需要码2，技能不位移，不许短时间内连续开关，否则后果自负" },
-            { FreeMove, $"格式：{FreeMove} on/off，需要码2，无视墙体地形等自由移动，用于遁地，不许短时间内连续开关，否则后果自负" }
+            { FreeMove, $"格式：{FreeMove} on/off，需要码2，无视墙体地形等自由移动，用于遁地，不许短时间内连续开关，否则后果自负" },
+            { CloudAuthCommand, "格式：/tpauth [refresh|status]，向授权服务器上报一次（自动注册 / 心跳）或查看当前授权状态" },
+            { RoomCommand, "格式：/tproom [create 密码 [名称]|join 房号 密码|invite|gather|follow on/off|stop|leave|close|status]，遥控房间（多人联动传送），需要后台发放 RemoteControl 功能位" }
         };
 
         #endregion
 
         internal static Configuration Configuration { get; set; }
         internal WindowSystem WindowSystem = new("Teleport");
+
+        // 遥控房间（多人联动传送）：房主发指令，成员各自轮询执行。
+        internal RoomController Rooms { get; init; }
+        private RoomWindow RoomWindow { get; init; }
 
         private ConfigWindow ConfigWindow { get; init; }
 
@@ -192,11 +210,72 @@ namespace Teleport
 
         // 硬件id
         public static string MacId = MachineCodeGenerator.GenerateMachineCode();
-        public static string MacIdV2 = MachineCodeGenerator.GenerateMachineCodeV2();
+
+        // WMI 在部分机器上会被安全软件拦掉（抛「Unable to fetch hardware information」）。
+        // 这里不能让它把整个 Plugin 类型的静态构造炸掉——否则插件直接加载失败。
+        // 拿不到就返回空串：旧激活码自然是未激活，云授权那边会退回 CloudAuthMachineCode 的兜底机器码。
+        public static string MacIdV2 = BuildMachineCodeV2Safe();
+
+        private static string BuildMachineCodeV2Safe()
+        {
+            try
+            {
+                return MachineCodeGenerator.GenerateMachineCodeV2();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    PluginLog.Warning($"[XTeleport] 读取硬件指纹失败，将使用兜底机器码：{ex.Message}");
+                }
+                catch
+                {
+                    // 日志系统还没就绪时不允许再抛。
+                }
+
+                return string.Empty;
+            }
+        }
 
         private static bool enable = false;
         private static bool enablePro = false;
         private static bool nekoVerify = false;
+
+        #region 云授权（/v1/register）
+
+        private static string? machineFingerprint;
+        private static DateTime lastCloudAuthAttemptUtc = DateTime.MinValue;
+        private static string lastCloudAuthCharacter = "";
+        private static int cloudAuthBusy;
+
+        /// <summary>
+        /// 上报给服务端的机器码。优先用 WMI 硬件指纹（MacIdV2），
+        /// 被安全软件拦住时退回到纯 BCL 摘要，保证授权链路不会因为一次 WMI 失败整条断掉。
+        /// </summary>
+        internal static string MachineFingerprint
+        {
+            get
+            {
+                if (machineFingerprint != null)
+                    return machineFingerprint;
+
+                try
+                {
+                    machineFingerprint = CloudAuthMachineCode.Normalize(MacIdV2);
+                }
+                catch (Exception ex)
+                {
+                    PluginLog.Warning($"[XTeleport][云授权] 读取硬件指纹失败，改用兜底机器码：{ex.Message}");
+                    machineFingerprint = CloudAuthMachineCode.BuildFallback();
+                }
+
+                return machineFingerprint;
+            }
+        }
+
+        internal static bool CloudAuthBusy => Volatile.Read(ref cloudAuthBusy) != 0;
+
+        #endregion
 
         internal static RepeatedTask SpeedTesk;
 
@@ -242,6 +321,7 @@ namespace Teleport
             Speed = 1;
             Configuration = Svc.PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
             Configuration.Initialize(Svc.PluginInterface);
+            EnsureInstallationId();
             DiveTpTerritoryHelper.EnsureInitialized();
             PluginLog.Log($"当前硬件id为：{MacId}");
             ConfigWindow = new ConfigWindow(this);
@@ -250,11 +330,14 @@ namespace Teleport
             QuickTPWindow = new QuickTPWindow(this);
             QuickTPFloatingWindow = new QuickTPFloatingWindow(QuickTPWindow);
             PartyListTeleportOverlay = new PartyListTeleportOverlay();
+            Rooms = new RoomController();
+            RoomWindow = new RoomWindow(Rooms);
             WindowSystem.AddWindow(ConfigWindow);
             WindowSystem.AddWindow(MainWindow);
             WindowSystem.AddWindow(XCountWindow);
             WindowSystem.AddWindow(QuickTPWindow);
             WindowSystem.AddWindow(QuickTPFloatingWindow);
+            WindowSystem.AddWindow(RoomWindow);
             foreach (var (command, helpMessage) in CommandsDictionary)
             {
                 Svc.Commands.AddHandler(command, new CommandInfo(OnCommand)
@@ -268,6 +351,8 @@ namespace Teleport
             CheckActivation();
             CheckActivationPro();
             CheckNekoVerifier();
+            InitCloudAuth();
+            Svc.ClientState.Login += OnCloudAuthLogin;
             Svc.PluginInterface.UiBuilder.Draw += DrawUI;
             Svc.PluginInterface.UiBuilder.OpenConfigUi += DrawConfigUI;
             Svc.Chat.ChatMessage += OnChatMessage;
@@ -287,6 +372,303 @@ namespace Teleport
         {
             CheckNekoVerifier();
         }
+
+        #region 云授权（按 XTeleport.CloudAuth/docs/plugin-integration-guide.md）
+
+        /// <summary>
+        /// installationId 只在第一次启动时生成一次，之后永久固定（指南第 1 节，最容易写错的地方）。
+        /// </summary>
+        private static void EnsureInstallationId()
+        {
+            if (!string.IsNullOrWhiteSpace(Configuration.InstallationId))
+            {
+                Configuration.InstallationId = Configuration.InstallationId.Trim();
+                return;
+            }
+
+            Configuration.InstallationId = Guid.NewGuid().ToString("D");
+            Configuration.Save();
+            PluginLog.Log($"[XTeleport][云授权] 首次生成 installationId：{Configuration.InstallationId}");
+        }
+
+        private void InitCloudAuth()
+        {
+            CloudAuthGate.Initialize(
+                BuildCloudAuthContext,
+                OnCloudAuthStateChanged,
+                new CloudAuthSnapshot
+                {
+                    Status = Configuration.CloudAuthStatus,
+                    Message = Configuration.CloudAuthMessage,
+                    PlayerName = Configuration.CloudAuthPlayerName,
+                    LicenseId = Configuration.CloudAuthLicenseId,
+                    Features = Configuration.CloudAuthFeatures ?? Array.Empty<string>(),
+                    Products = Array.Empty<string>(),
+                    CheckedAtUtc = Configuration.CloudAuthCheckedAtUtc,
+                    ExpiresAtUtc = Configuration.CloudAuthExpiresAtUtc
+                });
+
+            // 玩家可能在插件加载前就已经登录，所以两个入口都要覆盖（指南 3.1）。
+            // 注意：这里绝不能同步等 HTTP，否则会卡住插件加载。
+            if (Svc.ClientState.IsLoggedIn)
+                _ = RefreshCloudAuthAsync("插件加载");
+        }
+
+        private static CloudAuthContext? BuildCloudAuthContext()
+        {
+            if (Configuration is null || !Configuration.CloudAuthEnabled)
+                return null;
+
+            // 服务地址 / productKey 封在 Teleport.Protected 里，主程序集不接触。
+            return CloudAuthGate.BuildContext(
+                Configuration.InstallationId,
+                MachineFingerprint,
+                BuildGameAccount());
+        }
+
+        /// <summary>角色名 + 家庭服务器。跨服时用 HomeWorld，同一个人不会变成两条记录。</summary>
+        /// <summary>
+        /// 遥控房间用：当前所在服务器。
+        ///
+        /// 和 BuildGameAccount 的区别在于「跨界」：FF14 跨服组队时，
+        /// 玩家的 HomeWorld 还是自己家服，但人已经在对方服务器了。
+        /// 房间是「现在在一起」，必须看 CurrentWorld；用 HomeWorld 会永远报「不在同一个服务器」。
+        /// 云授权那边继续用 HomeWorld —— 同一个人跨服不该变成两条许可证。
+        /// </summary>
+        internal static GameAccountDto? BuildCurrentAccount()
+        {
+            var player = StaticUtils.LocalPlayer;
+            if (player is null)
+                return null;
+
+            try
+            {
+                var worldId = (int)player.CurrentWorld.RowId;
+                if (worldId <= 0)
+                    worldId = (int)player.HomeWorld.RowId;
+
+                return new GameAccountDto
+                {
+                    CharacterName = player.Name.TextValue,
+                    WorldId = worldId > 0 ? worldId : null,
+                    TerritoryId = (int)Svc.ClientState.TerritoryType
+                };
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Warning($"[XTeleport][遥控] 读取当前服务器失败：{ex.Message}");
+                return null;
+            }
+        }
+
+        internal static GameAccountDto? BuildGameAccount()
+        {
+            var player = StaticUtils.LocalPlayer;
+            if (player is null)
+                return null;   // 还没进角色：这一趟先不带，心跳会补上
+
+            try
+            {
+                var worldId = (int)player.HomeWorld.RowId;
+
+                string? worldName = null;
+                try
+                {
+                    worldName = Svc.Data.GetExcelSheet<World>().GetRow((uint)worldId).Name.ToString();
+                }
+                catch (Exception ex)
+                {
+                    // 服务器名只是给后台看的，取不到不影响授权判定。
+                    PluginLog.Debug($"[XTeleport][云授权] 取服务器名失败：{ex.Message}");
+                }
+
+                return new GameAccountDto
+                {
+                    CharacterName = player.Name.TextValue,
+                    WorldId = worldId > 0 ? worldId : null,
+                    WorldName = string.IsNullOrWhiteSpace(worldName) ? null : worldName,
+                    TerritoryId = (int)Svc.ClientState.TerritoryType
+                };
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Warning($"[XTeleport][云授权] 读取角色信息失败：{ex.Message}");
+                return null;
+            }
+        }
+
+        private static void OnCloudAuthStateChanged(CloudAuthState state)
+        {
+            var snapshot = state.ToSnapshot();
+            Configuration.CloudAuthStatus = snapshot.Status;
+            Configuration.CloudAuthMessage = snapshot.Message ?? "";
+            Configuration.CloudAuthPlayerName = snapshot.PlayerName ?? "";
+            Configuration.CloudAuthLicenseId = snapshot.LicenseId ?? "";
+            Configuration.CloudAuthFeatures = snapshot.Features ?? Array.Empty<string>();
+            Configuration.CloudAuthCheckedAtUtc = snapshot.CheckedAtUtc;
+            Configuration.CloudAuthExpiresAtUtc = snapshot.ExpiresAtUtc;
+            Configuration.Save();
+        }
+
+        private void OnCloudAuthLogin()
+        {
+            // 刚从外面进来时角色数据可能还没就绪，稍微等一下再上报。
+            _ = Task.Delay(3000).ContinueWith(_ => RefreshCloudAuthAsync("玩家登录"));
+        }
+
+        /// <summary>向 /v1/register 上报一次。插件里的刷新按钮、命令、心跳都走这里。</summary>
+        internal static async Task<RegisterResponseDto> RefreshCloudAuthAsync(string reason, bool notifyInChat = false)
+        {
+            if (Configuration is null || !Configuration.CloudAuthEnabled)
+                return RegisterResponseDto.Fail(CloudAuthStatuses.Unknown, "云授权已关闭。");
+
+            if (Interlocked.Exchange(ref cloudAuthBusy, 1) == 1)
+                return RegisterResponseDto.Fail("busy", "已有一次授权刷新在进行中。");
+
+            lastCloudAuthAttemptUtc = DateTime.UtcNow;
+            try
+            {
+                if (notifyInChat)
+                    Svc.Chat.Print($"[XTeleport] 正在向授权服务器上报（{reason}）…");
+
+                var result = await CloudAuthGate.RefreshAsync().ConfigureAwait(false);
+                var state = CloudAuthGate.State;
+
+                if (result.Status == CloudAuthStatuses.Ok)
+                {
+                    var expiry = CloudAuthGate.DescribeExpiry();
+                    var message = $"[XTeleport] 认证成功：{state.PlayerName ?? "<未知角色>"}｜功能：{CloudAuthGate.DescribeFeatures()}｜到期：{expiry}";
+                    if (notifyInChat) Svc.Chat.Print(message);
+                    else PluginLog.Log(message);
+
+                    if (CloudAuthGate.IsExpiringSoon())
+                        Svc.Chat.PrintError($"[XTeleport] 许可证即将到期，请及时续期：{expiry}");
+                }
+                else if (result.Status == CloudAuthStatuses.Banned)
+                {
+                    Svc.Chat.PrintError($"[XTeleport] 已被限制：{result.Message}");
+                }
+                else if (CloudAuthStatuses.IsTerminal(result.Status))
+                {
+                    var message = $"[XTeleport] 授权失败（{CloudAuthStatusText.Describe(result.Status)}）：{result.Message}";
+                    if (notifyInChat) Svc.Chat.PrintError(message);
+                    else PluginLog.Warning(message);
+                }
+                else
+                {
+                    // 超时 / 断网：保持上一次结论，绝不能说成「被封」。
+                    var kept = CloudAuthStatusText.Describe(state.Status);
+                    PluginLog.Warning($"[XTeleport] 授权服务暂不可用：{result.Message}（保持上一次状态：{kept}）");
+                    if (notifyInChat)
+                        Svc.Chat.PrintError($"[XTeleport] 连不上授权服务器，已保持上次状态：{kept}");
+                }
+
+                return result;
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Error($"[XTeleport][云授权] 刷新失败：{ex}");
+                return RegisterResponseDto.Fail(CloudAuthStatuses.Offline, ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref cloudAuthBusy, 0);
+            }
+        }
+
+        /// <summary>心跳 + 换角色重报。框架线程里每帧调用，只做节流判断，不发请求。</summary>
+        private static void TickCloudAuth()
+        {
+            if (Configuration is null || !Configuration.CloudAuthEnabled)
+                return;
+
+            var currentCharacter = StaticUtils.LocalPlayer?.Name.TextValue ?? "";
+            if (string.IsNullOrEmpty(currentCharacter))
+                return;
+
+            var interval = TimeSpan.FromMinutes(CloudAuthGate.HeartbeatMinutes);
+            var sinceLast = DateTime.UtcNow - lastCloudAuthAttemptUtc;
+
+            if (sinceLast < interval)
+            {
+                // 同一次在线期间换了角色：尽快重报一次，免得沿用上一个角色的 features。
+                if (string.Equals(currentCharacter, lastCloudAuthCharacter, StringComparison.Ordinal))
+                    return;
+
+                if (sinceLast < TimeSpan.FromSeconds(60))
+                    return;
+            }
+
+            lastCloudAuthCharacter = currentCharacter;
+            _ = RefreshCloudAuthAsync("心跳");
+        }
+
+        /// <summary>
+        /// 打开自助验证页面：先把「角色名 + 服务器 + 机器码后 8 位」换成 6 位验证码，
+        /// 再带着 code 参数打开浏览器 —— 玩家在网页上不用手填任何东西。
+        /// </summary>
+        internal static async Task OpenVerifyPageAsync()
+        {
+            var account = BuildGameAccount();
+            if (account is null || account.WorldId is null || string.IsNullOrWhiteSpace(account.CharacterName))
+            {
+                Svc.Chat.PrintError("[XTeleport] 还没读到角色信息，先进游戏再点这个按钮。");
+                return;
+            }
+
+            var result = await CloudAuthGate.RequestSelfCodeAsync(
+                account.CharacterName, account.WorldId.Value, MachineFingerprint).ConfigureAwait(false);
+
+            var url = CloudAuthGate.VerifyUrl;
+            if (result.HasCode)
+            {
+                url = $"{url}?code={Uri.EscapeDataString(result.Code!)}";
+                Svc.Chat.Print($"[XTeleport] 已打开验证页面，验证码 {result.Code}；在网页上点一次「验证并登记」即可。");
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(result.Message))
+                    Svc.Chat.PrintError($"[XTeleport] 生成验证码失败：{result.Message}");
+                Svc.Chat.Print("[XTeleport] 已打开验证页面，请手动填写角色名 / 服务器 ID / 机器码后 8 位。");
+            }
+
+            Util.OpenLink(url);
+        }
+
+        internal static void PrintCloudAuthStatus()
+        {
+            var state = CloudAuthGate.State;
+            Svc.Chat.Print($"[XTeleport] 云授权：{CloudAuthStatusText.Describe(state.Status)}" +
+                           (state.IsAuthenticated ? $"｜角色：{state.PlayerName ?? "<未知>"}" : ""));
+
+            if (state.IsAuthenticated)
+                Svc.Chat.Print($"[XTeleport] 功能：{CloudAuthGate.DescribeFeatures()}");
+
+            if (state.ExpiresAt is not null)
+            {
+                Svc.Chat.Print($"[XTeleport] 许可证到期：{CloudAuthGate.DescribeExpiry()}");
+            }
+            else if (state.IsAuthenticated)
+            {
+                Svc.Chat.Print("[XTeleport] 许可证到期：服务端未下发到期时间");
+            }
+
+            if (state.CheckedAt > DateTimeOffset.MinValue)
+                Svc.Chat.Print($"[XTeleport] 最后校验：{state.CheckedAt:yyyy-MM-dd HH:mm:ss}");
+
+            if (!string.IsNullOrWhiteSpace(state.Message))
+                Svc.Chat.Print($"[XTeleport] 服务端说明：{state.Message}");
+
+            if (Configuration is not null)
+            {
+                Svc.Chat.Print($"[XTeleport] 旧版激活码：" +
+                               (Configuration.LegacyLocalActivationEnabled
+                                   ? "已启用（与云端 features 并存）"
+                                   : "已停用（功能只由云端 features 决定）"));
+            }
+        }
+
+        #endregion
 
         #region 使用/echo触发的功能
 
@@ -419,6 +801,27 @@ namespace Teleport
         {
             if (StaticUtils.LocalPlayer == null)
                 return;
+
+            // 遥控房间：房主在任意频道发 !xtp gather 就让全房间集合（方便塞进游戏宏）。
+            // 只认房主自己发的，路人喊话不会触发任何人的传送。
+            if (Configuration.RoomChatTriggerEnabled && Rooms.InRoom && Rooms.IsOwner)
+            {
+                foreach (var payload in message.Message.Payloads)
+                {
+                    if (payload is not TextPayload triggerPayload)
+                        continue;
+
+                    if (string.Equals(
+                            triggerPayload.Text.Trim(),
+                            Configuration.RoomChatTriggerKeyword,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = ReportRoomActionAsync(Rooms.SendGatherAsync());
+                        break;
+                    }
+                }
+            }
+
             // 解析小队频道
             if (Configuration.RecvAeTpCmd && message.LogKind == XivChatType.Party)
             {
@@ -480,6 +883,11 @@ namespace Teleport
             Svc.Chat.ChatMessage -= OnChatMessage;
             Svc.Chat.ChatMessage -= OnTriChatMessage;
             Svc.ClientState.Login -= CheckNekoVerifier;
+            Svc.ClientState.Login -= OnCloudAuthLogin;
+            // 先停掉房间轮询，再释放 HTTP 客户端；否则轮询可能抓到已释放的 HttpClient。
+            Rooms.Dispose();
+            RoomWindow.Dispose();
+            CloudAuthGate.Dispose();
             ConfigWindow.Dispose();
             MainWindow.Dispose();
             QuickTPWindow.Dispose();
@@ -494,6 +902,7 @@ namespace Teleport
         private void onUpdate(object _)
         {
             updateStatus();
+            TickCloudAuth();
         }
 
         private void updateStatus()
@@ -617,6 +1026,33 @@ namespace Teleport
             if (TPAbort.Equals(command))
             {
                 QuickTPWindow.CancelPendingOperation();
+                return;
+            }
+
+            // 云授权：/tpauth 查看状态，/tpauth refresh 立即上报一次
+            if (CloudAuthCommand.Equals(command))
+            {
+                var action = (args ?? "").Trim().ToLowerInvariant();
+                if (action is "" or "status" or "状态" or "查询")
+                {
+                    PrintCloudAuthStatus();
+                    return;
+                }
+
+                if (action is "refresh" or "刷新" or "reload" or "register")
+                {
+                    _ = RefreshCloudAuthAsync("手动刷新", notifyInChat: true);
+                    return;
+                }
+
+                Svc.Chat.PrintError("[XTeleport] 用法：/tpauth 查看状态；/tpauth refresh 立即刷新授权");
+                return;
+            }
+
+            // 遥控房间：/tproom 打开窗口，其余子命令见 HandleRoomCommand
+            if (RoomCommand.Equals(command))
+            {
+                HandleRoomCommand(args);
                 return;
             }
 
@@ -957,18 +1393,36 @@ namespace Teleport
             return angle / 180 * (float)Math.PI;
         }
 
-        // 判断激活码是否对应机器码
+        // 判断旧版激活码（码1）是否对应机器码。
+        //
+        // 旧码现在默认停用：功能一律由云授权的 features 决定。
+        // 原来这里还有一个硬编码万能码（LocalActivation == "闲鱼小店死个妈"），
+        // 那等于一个能白嫖全部功能的后门，已经删掉。
+        // 保留代码路径 + 开关，只是为了万一旧渠道还要继续发码时能一键恢复。
         internal static void CheckActivation()
         {
+            if (Configuration is null || !Configuration.LegacyLocalActivationEnabled)
+            {
+                enable = false;
+                return;
+            }
+
             var activationCode = MachineCodeGenerator.GenerateActivationCode(MacId, 1);
-            enable = Configuration.LocalActivation.Equals("闲鱼小店死个妈") ||
+            enable = !string.IsNullOrEmpty(Configuration.LocalActivation) &&
                      activationCode.Equals(Configuration.LocalActivation);
         }
 
         internal static void CheckActivationPro()
         {
+            if (Configuration is null || !Configuration.LegacyLocalActivationEnabled)
+            {
+                enablePro = false;
+                return;
+            }
+
             var activationCode = MachineCodeGenerator.GenerateActivationCode(MacIdV2, 2);
-            enablePro = activationCode.Equals(Configuration.LocalActivationPro);
+            enablePro = !string.IsNullOrEmpty(Configuration.LocalActivationPro) &&
+                        activationCode.Equals(Configuration.LocalActivationPro);
         }
 
         internal static void CheckNekoVerifier()
@@ -978,18 +1432,49 @@ namespace Teleport
             nekoVerify = true;
         }
 
+        #region 功能门禁（云授权为主，旧激活码默认停用）
+
+        // 云授权是唯一权威：status=ok 且 features 里带这个功能才开放。
+        // 旧版手动发码只在设置里显式打开「旧版激活码」开关后才参与判定，
+        // 默认是关的——避免出现第二套绕过云端的入口。
+        // 两条路都在「执行前」判断，不能只在界面上藏按钮（指南第 3.2 节）。
+
+        private static bool LegacyActivationEnabled =>
+            Configuration is not null && Configuration.LegacyLocalActivationEnabled;
+
+        /// <summary>普通传送：云端 NormalTeleport（或显式开启的旧码1）。</summary>
+        internal static bool AllowsNormalTp =>
+            CloudAuthGate.IsFeatureEnabled(CloudAuthFeatures.NormalTeleport) ||
+            (LegacyActivationEnabled && enable && nekoVerify);
+
+        /// <summary>潜水发包 TP：云端 DivePacketTeleport（或显式开启的旧码2）。</summary>
+        internal static bool AllowsDiveTp =>
+            CloudAuthGate.IsFeatureEnabled(CloudAuthFeatures.DivePacketTeleport) ||
+            (LegacyActivationEnabled && enablePro && nekoVerify);
+
+        /// <summary>组队传送：云端 PartyTeleport（或显式开启的旧码2）。</summary>
+        internal static bool AllowsPartyTp =>
+            CloudAuthGate.IsFeatureEnabled(CloudAuthFeatures.PartyTeleport) ||
+            (LegacyActivationEnabled && enablePro && nekoVerify);
+
         // 获取当前激活状态
-        internal static bool GetActivation()
-        {
-            return enable && nekoVerify;
-        }
+        internal static bool GetActivation() => AllowsNormalTp;
 
-        internal static bool GetActivationLocal() => enable;
+        internal static bool GetActivationLocal() =>
+            CloudAuthGate.IsAuthenticated || (LegacyActivationEnabled && enable);
 
-        internal static bool GetActivationPro() => enablePro && nekoVerify;
+        internal static bool GetActivationPro() => AllowsDiveTp || AllowsPartyTp;
+
+        internal static bool GetLegacyActivationActive() =>
+            LegacyActivationEnabled && (enable || enablePro);
+
+        #endregion
 
         internal void DrawUI()
         {
+            // 建房/加入完成后要把邀请文本塞进剪贴板，而剪贴板只能在 ImGui 帧里碰，
+            // 所以放在这里每帧检查一次（窗口关着也要生效）。
+            RoomWindow.Tick();
             QuickTPFloatingWindow.IsOpen = true;
             WindowSystem.Draw();
             PartyListTeleportOverlay.Draw();
@@ -1004,6 +1489,122 @@ namespace Teleport
         internal void DrawConfigUI() => ConfigWindow.IsOpen = true;
 
         internal void DrawXCountUI() => XCountWindow.IsOpen = true;
+
+        internal void DrawRoomUI() => RoomWindow.IsOpen = true;
+
+        /// <summary>
+        /// /tproom 的子命令分发。无参数时打开窗口。
+        /// 遥控功能默认不给任何人开，所以每个入口都先过 FeatureEnabled（在 RoomController 里）。
+        /// </summary>
+        private void HandleRoomCommand(string? args)
+        {
+            var parts = (args ?? string.Empty).Trim()
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            if (parts.Length == 0)
+            {
+                RoomWindow.IsOpen = true;
+                return;
+            }
+
+            var sub = parts[0].ToLowerInvariant();
+            switch (sub)
+            {
+                case "create" or "创建" or "开房":
+                    if (parts.Length < 2)
+                    {
+                        Svc.Chat.PrintError("[XTeleport][遥控] 用法：/tproom create 密码 [房间名]");
+                        return;
+                    }
+
+                    var roomName = parts.Length > 2 ? string.Join(' ', parts.Skip(2)) : null;
+                    _ = ReportRoomActionAsync(Rooms.CreateRoomAsync(parts[1], roomName));
+                    return;
+
+                case "join" or "加入":
+                    if (parts.Length < 3)
+                    {
+                        Svc.Chat.PrintError("[XTeleport][遥控] 用法：/tproom join 房号 密码");
+                        return;
+                    }
+
+                    _ = ReportRoomActionAsync(Rooms.JoinRoomAsync(parts[1], parts[2]));
+                    return;
+
+                case "gather" or "集合":
+                    _ = ReportRoomActionAsync(Rooms.SendGatherAsync());
+                    return;
+
+                case "follow" or "跟随":
+                    var enable = parts.Length < 2 || parts[1].ToLowerInvariant() is "on" or "1" or "开" or "true";
+                    Rooms.SetFollow(enable);
+                    return;
+
+                case "stop" or "停止":
+                    _ = ReportRoomActionAsync(Rooms.SendStopAsync());
+                    return;
+
+                case "leave" or "离开":
+                    _ = ReportRoomActionAsync(Rooms.LeaveRoomAsync());
+                    return;
+
+                case "close" or "关闭":
+                    _ = ReportRoomActionAsync(Rooms.CloseRoomAsync());
+                    return;
+
+                case "status" or "状态":
+                    PrintRoomStatus();
+                    return;
+
+                case "invite" or "邀请" or "复制":
+                    if (!Rooms.InRoom)
+                    {
+                        Svc.Chat.PrintError("[XTeleport][遥控] 还没进房间，没有可邀请的内容。");
+                        return;
+                    }
+
+                    Rooms.RequestInviteCopy();
+                    Svc.Chat.Print($"[XTeleport][遥控] 邀请文本已放入剪贴板：{Rooms.JoinCommandText}");
+                    return;
+
+                default:
+                    RoomWindow.IsOpen = true;
+                    return;
+            }
+        }
+
+        private void PrintRoomStatus()
+        {
+            if (!Rooms.FeatureEnabled)
+            {
+                Svc.Chat.PrintError("[XTeleport][遥控] 遥控功能未开通，请联系管理员发放。");
+                return;
+            }
+
+            if (!Rooms.InRoom)
+            {
+                Svc.Chat.Print("[XTeleport][遥控] 当前不在房间里。用 /tproom 打开窗口创建或加入。");
+                return;
+            }
+
+            Svc.Chat.Print($"[XTeleport][遥控] 房间 {Rooms.RoomCode}（{(Rooms.IsOwner ? "房主" : "成员")}）｜" +
+                           $"在线 {Rooms.OnlineCount}/{Rooms.Members.Length} 人｜跟随：{(Rooms.Following ? "开" : "关")}｜" +
+                           $"同步：{(Rooms.LastSyncAt is { } at ? at.ToString("HH:mm:ss") : "未同步")}");
+        }
+
+        private static async Task ReportRoomActionAsync(Task<string?> action)
+        {
+            try
+            {
+                var error = await action.ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(error))
+                    Svc.Chat.PrintError($"[XTeleport][遥控] {error}");
+            }
+            catch (Exception ex)
+            {
+                Svc.Chat.PrintError($"[XTeleport][遥控] 操作失败：{ex.Message}");
+            }
+        }
 
         // 快速传送
         internal void DoFastLoad()
